@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": ["./hooks/block-http-writes.sh"]
+      }
+    ]
+  }
+}
