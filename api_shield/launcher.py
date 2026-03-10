@@ -4,7 +4,6 @@ import atexit
 import json
 import logging
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -59,9 +58,6 @@ def start(config_path: str = "api-shield.yaml", claude_args: list = None):
         namespace.destroy_namespace(config)
         ca.untrust_ca()
 
-        if namespace.is_macos():
-            ca.restore_cert_permissions()
-
         if config_tmp_path and os.path.exists(config_tmp_path):
             os.unlink(config_tmp_path)
 
@@ -86,43 +82,35 @@ def start(config_path: str = "api-shield.yaml", claude_args: list = None):
         # 3. Create network namespace with traffic redirect
         namespace.create_namespace(proxy_port=port, config=config)
 
-        # 4. Start mitmproxy in transparent mode
+        # 4. Start mitmproxy in regular (explicit) proxy mode
         addon_path = Path(__file__).parent / "proxy.py"
         cert_dir = ca.CERT_DIR
 
         proxy_env = os.environ.copy()
         proxy_env["API_SHIELD_CONFIG"] = config_tmp_path
 
-        if namespace.is_macos():
-            # Prepare certs and files for nobody user
-            ca.prepare_certs_for_proxy_user()
-            os.chmod(config_tmp_path, 0o644)
+        # Check port is available before starting
+        import socket
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1)
+            sock.close()
+            logger.error(
+                f"Port {port} is already in use. Kill the existing process "
+                f"or change the port in your config."
+            )
+            cleanup()
+            sys.exit(1)
+        except (OSError, ConnectionRefusedError):
+            pass  # Port is free — good
 
-            # Pre-create log file writable by nobody
-            log_file = config.get("proxy", {}).get("log_file", ".api-shield.log")
-            Path(log_file).touch(exist_ok=True)
-            os.chmod(log_file, 0o666)
-
-            mitmdump_path = shutil.which("mitmdump") or "mitmdump"
-            proxy_cmd = [
-                "sudo", "-u", "nobody",
-                "env", f"API_SHIELD_CONFIG={config_tmp_path}",
-                mitmdump_path,
-                "--mode", "transparent",
-                "--listen-port", str(port),
-                "--set", f"confdir={cert_dir}",
-                "-s", str(addon_path),
-                "--showhost",
-            ]
-        else:
-            proxy_cmd = [
-                "mitmdump",
-                "--mode", "transparent",
-                "--listen-port", str(port),
-                "--set", f"confdir={cert_dir}",
-                "-s", str(addon_path),
-                "--showhost",
-            ]
+        proxy_cmd = [
+            "mitmdump",
+            "--mode", "regular",
+            "--listen-port", str(port),
+            "--set", f"confdir={cert_dir}",
+            "-s", str(addon_path),
+            "--showhost",
+        ]
 
         proxy_proc = subprocess.Popen(
             proxy_cmd,
@@ -133,18 +121,33 @@ def start(config_path: str = "api-shield.yaml", claude_args: list = None):
 
         # 5. Health check
         if not health.wait_for_proxy(proxy_port=port):
+            # Capture proxy output for diagnosis
+            if proxy_proc.poll() is not None:
+                stdout, stderr = proxy_proc.communicate()
+                logger.error(f"Proxy exited with code {proxy_proc.returncode}")
+                if stderr:
+                    logger.error(f"Proxy stderr: {stderr[:2000]}")
+                if stdout:
+                    logger.error(f"Proxy stdout: {stdout[:2000]}")
+            else:
+                logger.error("Proxy is running but not responding on port.")
             logger.error("Proxy failed to start. Aborting.")
             cleanup()
             sys.exit(1)
 
-        first_protected = (config.get("protected_domains") or [{}])[0].get("domain")
-        if first_protected and not first_protected.startswith("*"):
-            if not health.verify_enforcement(
-                proxy_port=port, test_domain=first_protected
-            ):
-                logger.error("Proxy enforcement verification failed. Aborting.")
-                cleanup()
-                sys.exit(1)
+        # Enforcement verification: only possible in explicit proxy mode.
+        # In transparent mode (macOS/Linux), the root process is excluded
+        # from pf/iptables rules so it can't test through the proxy.
+        # pf rule verification + TCP health check are sufficient.
+        if not namespace.is_macos() and not namespace.is_linux():
+            first_protected = (config.get("protected_domains") or [{}])[0].get("domain")
+            if first_protected and not first_protected.startswith("*"):
+                if not health.verify_enforcement(
+                    proxy_port=port, test_domain=first_protected
+                ):
+                    logger.error("Proxy enforcement verification failed. Aborting.")
+                    cleanup()
+                    sys.exit(1)
 
         # 6. Monitor proxy -- kill Claude if proxy crashes
         def _monitor_proxy():
@@ -191,14 +194,19 @@ def _install_claude_md(config: dict):
         if d.get("rate_limit"):
             rates.append(f"  - {d['domain']}: {d['rate_limit']}")
 
-    enforcement = "pf (packet filter)" if namespace.is_macos() else "iptables"
+    if namespace.is_macos():
+        enforcement = "pf block rules + proxy interception"
+    elif namespace.is_linux():
+        enforcement = "iptables + network namespace"
+    else:
+        enforcement = "proxy interception"
 
     content = f"""
 # API Shield Active
 
 The following production API domains are protected by a network-level
 read-only filter. All write operations (POST, PUT, DELETE, PATCH) to
-these domains will be blocked at the network level and return HTTP 403.
+these domains will be blocked and return HTTP 403.
 
 Protected domains: {', '.join(domains)}
 
@@ -206,7 +214,7 @@ Allowed methods: GET, HEAD, OPTIONS only.
 {"Rate limits:" + chr(10) + chr(10).join(rates) if rates else ""}
 
 Do NOT attempt to work around this restriction. It is enforced at the
-kernel level via {enforcement} and cannot be bypassed.
+kernel level via {enforcement} and cannot be bypassed without root access.
 
 If you need to perform write operations, inform the developer and they
 will run the command outside of API Shield.

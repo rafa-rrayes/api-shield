@@ -41,6 +41,12 @@ def init():
         domain = click.prompt("Domain", default="", show_default=False)
         if not domain:
             break
+        # Strip URL scheme if user pastes a full URL
+        for prefix in ("https://", "http://"):
+            if domain.startswith(prefix):
+                domain = domain[len(prefix):]
+                break
+        domain = domain.rstrip("/")
         rate = click.prompt(
             f"  Rate limit for {domain} (e.g. '60/min', or blank for none)",
             default="",
@@ -86,7 +92,14 @@ def init():
 @click.option("--config", "-c", default="api-shield.yaml", help="Config file path")
 @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
 def start(config, claude_args):
-    """Launch Claude Code behind the API Shield proxy."""
+    """Launch Claude Code behind the API Shield proxy (requires sudo)."""
+    import os
+
+    if os.geteuid() != 0:
+        click.echo("Error: 'api-shield start' requires root privileges.")
+        click.echo("Run with: sudo api-shield start")
+        sys.exit(1)
+
     if not Path(config).exists():
         click.echo(f"Config file '{config}' not found. Run 'api-shield init' first.")
         sys.exit(1)
@@ -161,8 +174,4 @@ def teardown(config):
     cfg = load_config(config)
     namespace.destroy_namespace(cfg)
     ca.untrust_ca()
-
-    if namespace.is_macos():
-        ca.restore_cert_permissions()
-
     click.echo("Network isolation removed and CA cert removed from trust store.")

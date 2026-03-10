@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 wheels/
+*.whl
 
 # Virtual environments
 .venv/
@@ -22,6 +23,7 @@ Thumbs.db
 
 # API Shield runtime
 .api-shield.log
+api-shield.yaml
 /tmp/api-shield-pf.conf
 
 # Testing

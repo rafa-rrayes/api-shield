@@ -7,12 +7,14 @@ from api_shield import ca
 
 
 class TestCAEnvVars:
-    def test_get_env_vars_returns_all_keys(self):
+    def test_get_env_vars_returns_only_additive_keys(self):
+        """Only NODE_EXTRA_CA_CERTS (additive). No SSL_CERT_FILE etc. (replacements)."""
         env = ca.get_env_vars()
-        assert "REQUESTS_CA_BUNDLE" in env
         assert "NODE_EXTRA_CA_CERTS" in env
-        assert "SSL_CERT_FILE" in env
-        assert "CURL_CA_BUNDLE" in env
+        # These REPLACE the CA bundle, breaking non-intercepted TLS
+        assert "SSL_CERT_FILE" not in env
+        assert "REQUESTS_CA_BUNDLE" not in env
+        assert "CURL_CA_BUNDLE" not in env
 
     def test_env_vars_point_to_cert_path(self):
         env = ca.get_env_vars()

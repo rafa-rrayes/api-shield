@@ -31,11 +31,10 @@ def generate_ca():
         logger.info("CA cert already exists, skipping generation.")
         return
 
-    # Generate using mitmproxy's built-in cert generation
-    subprocess.run(
-        ["mitmdump", "--set", f"confdir={CERT_DIR}", "-q", "--shutdown"],
-        check=True, timeout=30,
-    )
+    # Generate using mitmproxy's Python API directly
+    from mitmproxy.certs import CertStore
+
+    CertStore.create_store(CERT_DIR, "mitmproxy", key_size=2048)
 
     # Lock down the key file
     if CA_KEY.exists():
@@ -48,17 +47,20 @@ def trust_ca():
     """Add CA cert to system trust store. Requires elevated privileges."""
     system = platform.system()
 
+    is_root = os.geteuid() == 0
+    sudo = [] if is_root else ["sudo"]
+
     if system == "Darwin":
         subprocess.run([
-            "sudo", "security", "add-trusted-cert",
+            *sudo, "security", "add-trusted-cert",
             "-d", "-r", "trustRoot",
             "-k", "/Library/Keychains/System.keychain",
             str(CA_CERT),
         ], check=True)
     elif system == "Linux":
         dest = Path("/usr/local/share/ca-certificates/api-shield-ca.crt")
-        subprocess.run(["sudo", "cp", str(CA_CERT), str(dest)], check=True)
-        subprocess.run(["sudo", "update-ca-certificates"], check=True)
+        subprocess.run([*sudo, "cp", str(CA_CERT), str(dest)], check=True)
+        subprocess.run([*sudo, "update-ca-certificates"], check=True)
     else:
         logger.warning(
             f"Unsupported OS '{system}' for automatic CA trust. "
@@ -73,15 +75,18 @@ def untrust_ca():
     """Remove CA cert from system trust store. Called on teardown."""
     system = platform.system()
 
+    is_root = os.geteuid() == 0
+    sudo = [] if is_root else ["sudo"]
+
     if system == "Darwin":
         subprocess.run([
-            "sudo", "security", "remove-trusted-cert",
+            *sudo, "security", "remove-trusted-cert",
             "-d", str(CA_CERT),
         ], check=False)
     elif system == "Linux":
         dest = Path("/usr/local/share/ca-certificates/api-shield-ca.crt")
-        subprocess.run(["sudo", "rm", "-f", str(dest)], check=False)
-        subprocess.run(["sudo", "update-ca-certificates", "--fresh"], check=False)
+        subprocess.run([*sudo, "rm", "-f", str(dest)], check=False)
+        subprocess.run([*sudo, "update-ca-certificates", "--fresh"], check=False)
 
     logger.info("CA cert removed from system trust store.")
 
@@ -107,15 +112,18 @@ def restore_cert_permissions():
 
 
 def get_env_vars() -> dict:
-    """Return env vars that point HTTP libraries to our CA cert.
+    """Return env vars that add our CA cert to HTTP libraries' trust.
 
-    These are set as Tier 2 defense-in-depth. Even without them,
-    Tier 1 (iptables) ensures traffic goes through the proxy.
+    Only uses NODE_EXTRA_CA_CERTS which is ADDITIVE (appends to the
+    built-in CA bundle). We avoid SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+    and CURL_CA_BUNDLE because those REPLACE the entire CA bundle,
+    which breaks TLS for non-intercepted domains.
+
+    The CA is also added to the system trust store via trust_ca(),
+    so tools using the system store (curl, Python requests on Linux)
+    will trust it automatically.
     """
     cert_path = str(CA_CERT)
     return {
-        "REQUESTS_CA_BUNDLE": cert_path,
         "NODE_EXTRA_CA_CERTS": cert_path,
-        "SSL_CERT_FILE": cert_path,
-        "CURL_CA_BUNDLE": cert_path,
     }

@@ -16,7 +16,7 @@ import time
 import logging
 from collections import defaultdict
 from datetime import datetime, timezone
-from mitmproxy import http, ctx
+from mitmproxy import http, ctx, tls
 
 logger = logging.getLogger("api-shield")
 
@@ -72,9 +72,27 @@ class ReadOnlyFilter:
         self._rate_windows[key].append(now)
         return False
 
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Only intercept TLS for protected domains.
+
+        All other HTTPS traffic passes through as raw TCP — no MITM,
+        no certificate substitution. This ensures OAuth, package managers,
+        and other non-protected traffic work normally.
+        """
+        sni = data.client_hello.sni
+        if sni and not self._find_rule(sni):
+            data.ignore_connection = True
+
     def request(self, flow: http.HTTPFlow) -> None:
         host = flow.request.pretty_host
         method = flow.request.method.upper()
+
+        # CONNECT establishes HTTPS tunnels in regular proxy mode.
+        # Allow it — method enforcement happens inside the tunnel
+        # after TLS interception.
+        if method == "CONNECT":
+            return
+
         rule = self._find_rule(host)
 
         if not rule:

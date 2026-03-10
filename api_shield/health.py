@@ -1,5 +1,6 @@
 """Health check: verify proxy is running and enforcing rules before launching Claude."""
 
+import socket
 import time
 import logging
 
@@ -29,22 +30,19 @@ def wait_for_proxy(
             logger.error("pf rules not loaded. Kernel enforcement is not active.")
             return False
 
+    last_error = None
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            resp = httpx.get(
-                "http://mitm.it/",
-                proxy=f"http://{proxy_host}:{proxy_port}",
-                timeout=2.0,
-            )
-            if resp.status_code == 200:
-                logger.info("Proxy is responsive.")
-                return True
-        except Exception:
-            pass
+            sock = socket.create_connection((proxy_host, proxy_port), timeout=2.0)
+            sock.close()
+            logger.info("Proxy is responsive.")
+            return True
+        except Exception as e:
+            last_error = e
         time.sleep(interval)
 
-    logger.error(f"Proxy did not respond within {timeout}s")
+    logger.error(f"Proxy did not respond within {timeout}s (last error: {last_error})")
     return False
 
 

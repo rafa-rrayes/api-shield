@@ -4,7 +4,7 @@ Network-level read-only enforcement for [Claude Code](https://docs.anthropic.com
 
 ## Why
 
-When Claude Code has access to production APIs, you want a hard guarantee that it can only **read** data, never modify it. Environment variables and prompt instructions can be circumvented. API Shield enforces read-only access at the OS kernel level using transparent proxy interception.
+When Claude Code has access to production APIs, you want a hard guarantee that it can only **read** data, never modify it. Environment variables and prompt instructions can be circumvented. API Shield enforces read-only access at the OS kernel level.
 
 ## How It Works
 
@@ -12,8 +12,8 @@ API Shield uses a three-tier defense-in-depth approach:
 
 | Tier | Mechanism | Bypass Difficulty |
 |------|-----------|-------------------|
-| **1. Kernel enforcement** | Linux: iptables in network namespace / macOS: pf packet filter with route-to rules | Requires root access |
-| **2. Proxy env vars** | `HTTP_PROXY` / `HTTPS_PROXY` set for Claude process | Trivial (unset vars) |
+| **1. Kernel enforcement** | Linux: iptables in network namespace / macOS: pf block rules | Requires root access |
+| **2. Proxy interception** | `HTTP_PROXY` / `HTTPS_PROXY` → mitmproxy inspects and blocks write methods | Moderate (unset vars — but Tier 1 blocks direct connections) |
 | **3. Claude Code hooks** | PreToolUse hook blocks obvious write commands | Trivial (rephrase) |
 
 Tier 1 is the real security boundary. Tiers 2 and 3 provide early feedback to Claude so it doesn't waste tokens on requests that will be blocked.
@@ -22,19 +22,18 @@ Tier 1 is the real security boundary. Tiers 2 and 3 provide early feedback to Cl
 
 ```
 ┌─────────────────────────────────────────────────┐
-│  Claude Code (isolated network / pf-enforced)   │
+│  Claude Code (non-root, pf-enforced)            │
 │                                                 │
-│  Any outbound HTTP/HTTPS request                │
+│  HTTP_PROXY / HTTPS_PROXY → mitmproxy:8080      │
 │        │                                        │
 │        ▼                                        │
-│  iptables DNAT / pf route-to (kernel-level)     │
-│        │                                        │
-│        ▼                                        │
-│  mitmproxy (transparent mode)                   │
-│    ├─ GET, HEAD, OPTIONS  →  forward to origin  │
-│    └─ POST, PUT, DELETE   →  HTTP 403 blocked   │
+│  mitmproxy (regular proxy mode)                 │
+│    ├─ Protected domains: TLS intercepted        │
+│    │   ├─ GET, HEAD, OPTIONS  →  forward        │
+│    │   └─ POST, PUT, DELETE   →  HTTP 403       │
+│    └─ Other domains: TLS passthrough            │
 │                                                 │
-│  Non-protected domains pass through unmodified  │
+│  pf blocks direct :80/:443 (kernel backup)      │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -42,8 +41,8 @@ Tier 1 is the real security boundary. Tiers 2 and 3 provide early feedback to Cl
 
 | Platform | Enforcement | How |
 |----------|-------------|-----|
-| **Linux** | Full namespace isolation | Network namespace + iptables DNAT. Claude runs in a separate network stack. |
-| **macOS** | Full kernel enforcement | pf `route-to` rules redirect all TCP 80/443 traffic. Proxy runs as `nobody` user (excluded from rules to prevent loops). |
+| **Linux** | Full namespace isolation | Network namespace + iptables DNAT. Claude runs in a separate network stack where all HTTP/HTTPS traffic is redirected to the proxy. |
+| **macOS** | Full kernel enforcement | pf `block` rules prevent all direct TCP connections to ports 80/443 from non-root users. Claude (non-root) must use the proxy. The proxy runs as root (excluded from pf rules). |
 
 ## Quick Start
 
@@ -94,7 +93,7 @@ install_claude_md: true
 ### Run
 
 ```bash
-# Launch Claude Code behind the shield
+# Launch Claude Code behind the shield (requires sudo)
 sudo api-shield start
 
 # Pass arguments to Claude
@@ -105,7 +104,7 @@ sudo api-shield start -- --model sonnet
 
 ```bash
 # Test that writes are blocked (while shield is running)
-api-shield test https://api.example.com/resource
+sudo api-shield test https://api.example.com/resource
 
 # View audit log
 api-shield log
@@ -115,7 +114,7 @@ api-shield log --blocked-only
 ### Teardown
 
 ```bash
-# Remove network rules and untrust CA
+# Remove pf rules and untrust CA
 sudo api-shield teardown
 ```
 
@@ -154,22 +153,23 @@ The `templates/` directory contains reference configurations:
 - **`CLAUDE.md`** — Instructions injected into Claude's context explaining the restrictions
 - **`settings.json`** — Claude Code hook configuration for Tier 3 defense
 
-## How the macOS pf Enforcement Works
+## How the macOS Enforcement Works
 
-macOS lacks Linux-style network namespaces, but its `pf` packet filter provides equivalent kernel-level enforcement:
+macOS lacks Linux-style network namespaces, but its `pf` packet filter provides kernel-level enforcement:
 
-1. **Redirect rule** (`rdr`): All TCP traffic on ports 80/443 arriving on `lo0` is sent to mitmproxy
-2. **Route rule** (`pass out route-to lo0`): All outbound TCP 80/443 traffic is forced through `lo0` — this is what makes it kernel-enforced
-3. **Loop prevention** (`user != nobody`): mitmproxy runs as the `nobody` user, whose traffic is excluded from the route-to rule
+1. **Block rule**: `block return out proto tcp from any to any port {80, 443} user != root` — all non-root TCP connections to HTTP/HTTPS ports are blocked with an immediate RST
+2. **Proxy env vars**: `HTTP_PROXY` / `HTTPS_PROXY` point Claude to mitmproxy on port 8080
+3. **Selective TLS interception**: Only protected domains have TLS intercepted (via `tls_clienthello` SNI check). OAuth, npm, git, and other non-protected traffic passes through without MITM
+4. **Privilege separation**: mitmproxy runs as root (excluded from block rule). Claude runs as the original user via `setuid` (caught by block rule)
 
-The result: every process on the system has its HTTP/HTTPS traffic pass through the proxy. No environment variable, library setting, or application code can bypass it.
+The result: Claude **must** use the proxy for all HTTP/HTTPS traffic. The proxy inspects methods and blocks writes to protected domains. Direct connections are blocked at the kernel level.
 
 ## Security Model
 
 **What API Shield protects against:**
 - Claude writing/deleting production data via API calls
-- Bypassing proxy via environment variable manipulation
-- Bypassing proxy via raw socket connections
+- Bypassing proxy via environment variable manipulation (pf blocks direct connections)
+- Bypassing proxy via raw socket connections to ports 80/443
 - Bypassing proxy via alternative HTTP libraries
 
 **What API Shield does NOT protect against:**
@@ -180,7 +180,7 @@ The result: every process on the system has its HTTP/HTTPS traffic pass through 
 ## Requirements
 
 - Python 3.10+
-- Root/sudo access (for network rules and CA trust)
+- Root/sudo access (for pf rules and CA trust)
 - [mitmproxy](https://mitmproxy.org/) (installed automatically as dependency)
 
 ## License
